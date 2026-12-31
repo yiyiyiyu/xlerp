@@ -1,0 +1,124 @@
+# macOS 版自动构建：
+# - 推送 v* 标签或手动触发（填 tag 如 v2.22.0）时，在云端 macOS 打包 DMG
+# - 自动上传为对应 GitHub Release 的附件
+#
+# 关于架构：
+#   默认同时出 arm64（Apple Silicon）和 x64（Intel）两个 DMG。
+#   两次构建在**同一个 job 里串行**跑，不占额外并发 —— 免费账号并发数低，
+#   两个 macOS 作业并行会互相抢占（实测一个 cancelled、一个无限排队）。
+#   build-mac.sh 只是下载对应架构的 Electron 再组装，不需要真的在 Intel 机器上跑，
+#   所以 arm64 runner 上交叉出 x64 包是可靠的。
+#
+# 不签名：Apple 公证要 $99/年开发者账号。用户首次打开需要
+#   右键 →「打开」，或者跑 xattr -dr com.apple.quarantine /Applications/XLerp.app
+name: macos
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布附件的版本标签（如 v2.22.0，留空只做构建测试）'
+        required: false
+      arch:
+        description: '构建架构：both（默认，Apple Silicon + Intel）/ arm64 / x64'
+        required: false
+        default: 'both'
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+  ARCH: ${{ inputs.arch || 'both' }}
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      # 注意：checkout 用 main（构建脚本和源码永远取最新），
+      # 不要 checkout 标签——标签可能是旧 commit，里面没有后来新增的构建脚本。
+      # 版本号从 src/server.js 里读（build-mac.sh 自己会 grep），
+      # 发布到哪个 Release 由 TAG 决定。
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 环境信息
+        run: |
+          echo "主机架构: $(uname -m)"
+          echo "目标: $ARCH"
+          echo "版本标签: ${TAG:-（仅构建不发布）}"
+          sw_vers
+
+      - name: 构建 DMG
+        run: |
+          set -euo pipefail
+          chmod +x mac/build-mac.sh
+          # both → 串行出两个包；也可以只出某一个
+          if [ "$ARCH" = "both" ]; then ARCHES="arm64 x64"; else ARCHES="$ARCH"; fi
+          mkdir -p dist/mac-out
+          for a in $ARCHES; do
+            echo "================ 构建 $a ================"
+            TARGET_ARCH="$a" ./mac/build-mac.sh
+            # build-mac.sh 开头会 rm dist/XLerp-*-macOS-*.dmg（清自己上次的产物），
+            # 所以每个架构打完立刻挪到子目录，否则第二个架构会把第一个删掉。
+            mv dist/XLerp-*-macOS-"$a".dmg        dist/mac-out/
+            mv dist/XLerp-*-macOS-"$a".dmg.sha256 dist/mac-out/
+          done
+          echo "================ 产物 ================"
+          ls -lh dist/mac-out/
+
+      - name: 上传构建产物（Artifacts）
+        uses: actions/upload-artifact@v4
+        with:
+          name: xlerp-macos-dmg
+          path: |
+            dist/mac-out/XLerp-*-macOS-*.dmg
+            dist/mac-out/XLerp-*-macOS-*.dmg.sha256
+          if-no-files-found: error
+
+      - name: 上传 DMG 到 GitHub Release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          COUNT=$(ls dist/mac-out/XLerp-*-macOS-*.dmg 2>/dev/null | wc -l | tr -d ' ')
+          if [ "$COUNT" = "0" ]; then echo "未找到 DMG" >&2; exit 1; fi
+          echo "共 $COUNT 个 DMG → $TAG"
+          # Release 不存在就先建（三个工作流并发跑，谁先到谁建，其他直接传）
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            # 标题格式统一为「v2.22.6 · 一句话摘要」。
+            # 摘要只从 RELEASE.md 顶部的纯 ASCII 元数据读：
+            #   <!-- release-title: 一句话摘要 -->
+            # 和 android.yml / windows.yml 保持同一套规则。
+            TITLE="$TAG"
+            if [ -f RELEASE.md ]; then
+              SUM=$(sed -n 's/^<!--[[:space:]]*release-title:[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*-->[[:space:]]*$/\1/p' RELEASE.md | head -1)
+              [ -n "$SUM" ] && TITLE="$TAG · $SUM"
+            fi
+            echo "Release 标题: $TITLE"
+            # Release 正文：从 RELEASE.md 抽出本版更新段（锚点只用版本号）
+            VER="${TAG#v}"
+            BODYFILE="$(mktemp)"
+            awk -v ver="$VER" '
+              $0 ~ "^## " && index($0, ver) { f=1; print; next }
+              f && /^## / { exit }
+              f { print }
+            ' RELEASE.md > "$BODYFILE"
+            [ -s "$BODYFILE" ] || printf 'See RELEASE.md\n' > "$BODYFILE"
+            gh release create "$TAG" --title "$TITLE" --notes-file "$BODYFILE" --latest
+          fi
+          for f in dist/mac-out/XLerp-*-macOS-*.dmg dist/mac-out/XLerp-*-macOS-*.dmg.sha256; do
+            [ -f "$f" ] || continue
+            echo "上传 $f"
+            gh release upload "$TAG" "$f" --clobber
+          done
+          echo "完成"

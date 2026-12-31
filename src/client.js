@@ -1,0 +1,174 @@
+'use strict';
+/**
+ * XLerp 客户端（仅供后台代理使用）
+ * - 在本机 127.0.0.1 启动界面服务，并把 /api 请求转发到配置的服务端
+ * - 窗口由 XLerp.exe（Electron 桌面壳）负责打开，本进程永远不开浏览器
+ * - 用法：node client.js [--port <端口>] [--server <服务端地址>] [--config <配置文件>]
+ *   （--no-browser 仍然接受，只是不再有作用，老快捷方式不会因此报错）
+ */
+const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+const argv = process.argv.slice(2);
+const arg = (name, def) => { const i = argv.indexOf('--' + name); return i >= 0 && argv[i + 1] ? argv[i + 1] : def; };
+const APP_DIR = path.join(process.env.APPDATA || os.homedir(), 'XERP');
+const CFG_FILE = path.resolve(arg('config', path.join(APP_DIR, 'client.json')));
+const BASE_PORT = +arg('port', 18686);
+fs.mkdirSync(path.dirname(CFG_FILE), { recursive: true });
+
+function log(...m) {
+  try { fs.appendFileSync(path.join(path.dirname(CFG_FILE), 'client.log'), new Date().toLocaleString('zh-CN', { hour12: false }) + '  ' + m.join(' ') + '\n'); } catch (e) {}
+}
+let cfg = { server: '' };
+try { Object.assign(cfg, JSON.parse(fs.readFileSync(CFG_FILE, 'utf8').replace(/^﻿/, ''))); } catch (e) {}
+// 命令行优先：桌面版由计划任务按 config.json 里保存的模式启动，
+// 服务器地址以那边为准（系统设置 → 运行模式 里填的），不用再单独维护一份 client.json
+if (arg('server')) { try { cfg.server = String(arg('server')).trim(); } catch (e) {} }
+function normalize(s) {
+  s = String(s || '').trim();
+  if (!s) throw new Error('请填写服务器地址');
+  if (!/^https?:\/\//i.test(s)) s = 'http://' + s;
+  const u = new URL(s);
+  if (!u.hostname) throw new Error('服务器地址格式不正确');
+  return u.origin;
+}
+
+let INDEX_HTML = null;
+function indexHtml() {
+  if (INDEX_HTML) return INDEX_HTML;
+  try { const sea = require('node:sea'); if (sea.isSea()) return (INDEX_HTML = sea.getAsset('index.html', 'utf8')); } catch (e) {}
+  return (INDEX_HTML = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8'));
+}
+// 前端用到的第三方库随程序一起发布，不依赖外网
+const VENDOR = ['chart.umd.min.js', 'xlsx.full.min.js'], vendorCache = {};
+function vendorFile(p) {
+  const name = p.startsWith('/vendor/') && p.slice(8);
+  if (!VENDOR.includes(name)) return null;
+  if (vendorCache[name]) return vendorCache[name];
+  try { const sea = require('node:sea'); if (sea.isSea()) return (vendorCache[name] = Buffer.from(sea.getAsset('vendor/' + name))); } catch (e) {}
+  try { return (vendorCache[name] = fs.readFileSync(path.join(__dirname, 'vendor', name))); } catch (e) { return null; }
+}
+// 显式给 Content-Length：fetch 读到 EOF 才认为响应结束，
+// 没有长度又不 close 的话浏览器会一直挂着（登录卡在「登录中…」就是这个原因）
+const json = (res, status, obj) => {
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+};
+function readBody(req) {
+  return new Promise(resolve => {
+    // 流可能已经结束（或本来就没有 body），先看 readableEnded，别死等 end
+    if (req.readableEnded) return resolve({});
+    const c = [];
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try { resolve(JSON.parse(Buffer.concat(c).toString('utf8') || '{}')); } catch (e) { resolve({}); }
+    };
+    req.on('data', d => c.push(d));
+    req.on('end', finish);
+    req.on('error', finish);
+    // 兜底：5 秒还没结束就按已有内容解析，避免登录页永远卡在「登录中…」
+    setTimeout(finish, 5000);
+  });
+}
+
+// 把 /api/* 转发给服务端
+function proxy(req, res) {
+  if (!cfg.server) return json(res, 502, { error: '尚未配置服务器地址' });
+  let target;
+  try { target = new URL(req.url, cfg.server); } catch (e) { return json(res, 502, { error: '服务器地址格式不正确' }); }
+  const lib = target.protocol === 'https:' ? https : http;
+  const headers = { 'content-type': req.headers['content-type'] || 'application/json' };
+  if (req.headers.authorization) headers.authorization = req.headers.authorization;
+  if (req.headers['content-length']) headers['content-length'] = req.headers['content-length'];
+  const preq = lib.request(target, { method: req.method, headers, timeout: 20000 }, pres => {
+    // 服务端给了 content-length 就透传，浏览器才知道响应到哪结束；
+    // 没给（chunked）时显式关连接，别让 fetch 一直等 EOF
+    const h = { 'Content-Type': pres.headers['content-type'] || 'application/json', 'Cache-Control': 'no-store' };
+    if (pres.headers['content-length']) h['Content-Length'] = pres.headers['content-length'];
+    else h['Connection'] = 'close';
+    res.writeHead(pres.statusCode, h);
+    pres.pipe(res);
+  });
+  preq.on('timeout', () => preq.destroy(new Error('连接超时')));
+  preq.on('error', e => {
+    if (res.headersSent) return res.end();
+    const why = { ECONNREFUSED: '服务端未启动或端口不正确', ENOTFOUND: '找不到该主机', ETIMEDOUT: '连接超时', EHOSTUNREACH: '主机不可达', ECONNRESET: '连接被重置' }[e.code] || e.message;
+    json(res, 502, { error: `无法连接服务器 ${cfg.server}：${why}` });
+  });
+  req.pipe(preq);
+}
+
+let lastBeat = Date.now() + 60e3;
+const server = http.createServer(async (req, res) => {
+  const p = req.url.split('?')[0];
+  if (p.startsWith('/api/')) return proxy(req, res);
+  if (p === '/local/ping') return json(res, 200, { app: 'XERP-Client' });
+  if (p === '/local/heartbeat') { lastBeat = Date.now(); return json(res, 200, { ok: true }); }
+  if (p === '/local/config') {
+    // desktop 让前端知道「这是 Windows 桌面版」，mode 告诉它现在是哪种用法
+    if (req.method === 'GET') return json(res, 200, { server: cfg.server, desktop: true, mode: 'client' });
+    if (req.method === 'POST') {
+      try {
+        const body = await readBody(req);
+        const next = normalize(body.server);
+        cfg.server = next;
+        fs.writeFileSync(CFG_FILE, JSON.stringify(cfg, null, 2));
+        log('服务器地址已设置为', cfg.server);
+        return json(res, 200, { server: cfg.server });
+      } catch (e) { return json(res, 400, { error: e.message || '地址格式不正确' }); }
+    }
+  }
+  if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+    return res.end(indexHtml());
+  }
+  const v = req.method === 'GET' && vendorFile(p);
+  if (v) { res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=604800' }); return res.end(v); }
+  res.writeHead(404); res.end();
+});
+
+function findBrowser() {
+  // 桌面窗口由 XLerp.exe 自己开（Electron 原生窗口），这里不再找浏览器。
+  return null;
+}
+// 保留函数名，避免老的计划任务 / 快捷方式调不到；现在只是个空操作
+function openWindow() {}
+// 若已有本程序实例在运行，直接打开新窗口并退出
+function probe(port) {
+  return new Promise(resolve => {
+    http.get({ host: '127.0.0.1', port, path: '/local/ping', timeout: 1500 }, r => {
+      let d = ''; r.on('data', c => d += c); r.on('end', () => { try { resolve(JSON.parse(d).app === 'XERP-Client'); } catch (e) { resolve(false); } });
+    }).on('error', () => resolve(false)).on('timeout', function () { this.destroy(); resolve(false); });
+  });
+}
+function listen(port) {
+  return new Promise((resolve, reject) => {
+    const onErr = e => { server.removeListener('error', onErr); reject(e); };
+    server.once('error', onErr);
+    server.listen(port, '127.0.0.1', () => { server.removeListener('error', onErr); resolve(port); });
+  });
+}
+(async () => {
+  for (let port = BASE_PORT; port < BASE_PORT + 15; port++) {
+    try {
+      await listen(port);
+      log('客户端已启动，端口', port, '服务器', cfg.server || '(未配置)');
+      return;
+    } catch (e) {
+      if (e.code !== 'EADDRINUSE') { log('启动失败', e.message); process.exit(1); }
+      // 端口已被同一个代理占着 = 已经在跑了，不重复启动，也不退出（计划任务重启时靠这个不打架）
+      if (await probe(port)) { log('端口', port, '已有客户端在运行'); return; }
+    }
+  }
+  log('启动失败：没有可用端口'); process.exit(1);
+})();

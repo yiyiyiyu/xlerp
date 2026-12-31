@@ -1,0 +1,171 @@
+# Docker 镜像：推到 main 时只构建 + 冒烟测试；发版（推送 v* 标签）时构建 amd64 / arm64，
+# 推到 Docker Hub desstg/xlerp（主）和 ghcr.io/desstg/xlerp（备份），并把离线镜像包（docker load 用）附到对应的 GitHub Release。
+# 手动运行时填上版本标签（如 v2.20.1），可以给已发布的版本重新生成镜像和离线包。
+name: docker
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**', 'android/**', 'windows/**', 'fnos/**']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要重新发布的版本标签，如 v2.0.13（留空只做构建测试）'
+        required: false
+
+permissions:
+  contents: write   # 往 Release 上传离线镜像包
+  packages: write   # 推镜像到 ghcr.io
+
+env:
+  IMAGE: ghcr.io/desstg/xlerp
+  HUB_USER: desstg
+  HUB_IMAGE: docker.io/desstg/xlerp
+  # 要发布的版本标签：手动填的优先，其次是推送的 v* 标签；为空表示只测试不发布
+  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.ref }}
+
+      - name: 冒烟测试：构建本机架构镜像并跑起来
+        run: |
+          set -euo pipefail
+          docker build -t xerp:test .
+          docker run -d --name xerp-ci -p 8686:8686 -e XERP_STATS_URL= -e XERP_FEEDBACK_URL= -e XERP_ADMIN_PASSWORD=ci-pass-123 xerp:test
+          ok=0
+          for i in $(seq 30); do if curl -sf http://127.0.0.1:8686/api/ping >/dev/null 2>&1; then ok=1; break; fi; sleep 1; done
+          test "$ok" = 1 || { echo '服务没起来'; docker logs xerp-ci; exit 1; }
+          # 先把响应存到变量再判断，避免 curl | grep 在 pipefail 下被 SIGPIPE 判为失败
+          PING="$(curl -sf http://127.0.0.1:8686/api/ping)"
+          echo "ping: $PING"
+          case "$PING" in *'"app":"XERP"'*) ;; *) echo 'ping 里没有 app:XERP'; exit 1;; esac
+          HOME_HTML="$(curl -sf http://127.0.0.1:8686/)"
+          case "$HOME_HTML" in *'<title>'*) ;; *) echo '首页没有 title'; exit 1;; esac
+          # 环境变量设的初始密码生效、默认密码不能登录
+          # 注意：镜像跑的是 portal.js 多账套网关，登录要走 /api/portal/login（全局账号表），
+          # 直接打 /api/login 是公司库接口，网关会给它套会话校验，永远回「登录已失效」
+          LOGIN="$(curl -s -X POST -H 'Content-Type: application/json' -d '{"username":"admin","password":"ci-pass-123"}' http://127.0.0.1:8686/api/portal/login)"
+          echo "login: $LOGIN"
+          case "$LOGIN" in *token*) ;; *) echo '初始密码登录失败'; exit 1;; esac
+          CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"username":"admin","password":"admin123"}' http://127.0.0.1:8686/api/portal/login)"
+          echo "default-password http: $CODE"
+          test "$CODE" = 401 || { echo "默认密码居然能登录（HTTP $CODE）"; exit 1; }
+          # 数据写在 /data，时区是北京时间
+          docker exec xerp-ci ls /data/erp.db /data/config.json
+          test "$(docker exec xerp-ci node -e 'console.log(new Date().getTimezoneOffset())')" = -480
+          docker inspect --format '{{.State.Health.Status}}' xerp-ci
+          docker rm -f xerp-ci
+
+      - name: 版本号
+        if: env.TAG != ''
+        id: v
+        run: echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+        if: env.TAG != ''
+      - uses: docker/setup-buildx-action@v3
+        if: env.TAG != ''
+      - uses: docker/login-action@v3
+        if: env.TAG != ''
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Docker Hub：群晖 / 威联通 / 绿联 / 极空间的 Docker 界面搜索的都是 Docker Hub
+      # 没配 DOCKERHUB_TOKEN 就自动跳过，只推 ghcr.io，不让发版因为缺密钥卡住
+      - name: 判断 Docker Hub 是否可用
+        id: hub
+        if: env.TAG != ''
+        run: |
+          if [ -n "${{ secrets.DOCKERHUB_TOKEN }}" ]; then
+            echo "on=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "on=0" >> "$GITHUB_OUTPUT"
+            echo "::warning::未配置 DOCKERHUB_TOKEN，本次只推 ghcr.io，跳过 Docker Hub"
+          fi
+
+      - uses: docker/login-action@v3
+        if: env.TAG != '' && steps.hub.outputs.on == '1'
+        with:
+          username: ${{ env.HUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 推送多架构镜像到 ghcr.io
+        if: env.TAG != '' && steps.hub.outputs.on == '0'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.v.outputs.ver }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/desstg/XLerp
+            org.opencontainers.image.description=XLerp 轻量 ERP：进销存、财务、人事，数据留在自己的 NAS 里
+            org.opencontainers.image.licenses=AGPL-3.0
+
+      - name: 推送多架构镜像到 ghcr.io + Docker Hub
+        if: env.TAG != '' && steps.hub.outputs.on == '1'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.v.outputs.ver }}
+            ${{ env.IMAGE }}:latest
+            ${{ env.HUB_IMAGE }}:${{ steps.v.outputs.ver }}
+            ${{ env.HUB_IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/desstg/XLerp
+            org.opencontainers.image.description=XLerp 轻量 ERP：进销存、财务、人事，数据留在自己的 NAS 里
+            org.opencontainers.image.licenses=AGPL-3.0
+
+      - name: 离线镜像包（国内拉不动 ghcr.io 时用 docker load 导入）
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.v.outputs.ver }}
+        run: |
+          set -euo pipefail
+          # 每种架构单独导出（docker save 导不出非本机架构的镜像）；镜像名和 docker-compose.yml 里一致，导入后不用改配置
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" -t "$IMAGE:$VER" -t "$IMAGE:latest" \
+              --output "type=docker,dest=xlerp-$VER-docker-$arch.tar" .
+            gzip -9 "xlerp-$VER-docker-$arch.tar"
+          done
+          ls -lh xlerp-*-docker-*.tar.gz
+          # 检查离线包真能用：导入 amd64 包，跑起来能访问
+          docker rmi -f "$IMAGE:$VER" "$IMAGE:latest" 2>/dev/null || true
+          docker load -i "xlerp-$VER-docker-amd64.tar.gz"
+          docker run -d --name xerp-load -p 8687:8686 -e XERP_STATS_URL= -e XERP_FEEDBACK_URL= "$IMAGE:latest"
+          ok=0
+          for i in $(seq 30); do if curl -sf http://127.0.0.1:8687/api/ping >/dev/null 2>&1; then ok=1; break; fi; sleep 1; done
+          test "$ok" = 1 || { echo '离线包导入后服务没起来'; docker logs xerp-load; exit 1; }
+          PING2="$(curl -sf http://127.0.0.1:8687/api/ping)"
+          echo "ping: $PING2"
+          case "$PING2" in *"\"version\":\"$VER\""*) ;; *) echo "版本号不是 $VER"; exit 1;; esac
+          docker rm -f xerp-load
+          # arm64 包至少要有镜像清单和像样的大小
+          test "$(stat -c %s "xlerp-$VER-docker-arm64.tar.gz")" -gt 10000000
+          tar -tzf "xlerp-$VER-docker-arm64.tar.gz" > /tmp/arm64-list.txt
+          grep -q manifest.json /tmp/arm64-list.txt
+          # Release 可能由本地脚本稍后才建好，等一会儿
+          for i in $(seq 30); do gh release view "$TAG" >/dev/null 2>&1 && break; sleep 20; done
+          gh release upload "$TAG" xlerp-*-docker-*.tar.gz --clobber
+
+      - name: 上传离线镜像包（Artifacts）
+        if: env.TAG != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: xlerp-docker-images
+          path: xlerp-*-docker-*.tar.gz
+          if-no-files-found: error
